@@ -1545,8 +1545,8 @@ async fn browse(app: tauri::AppHandle, state: HttpServerState, query: BrowseQuer
 
 /// Builds the hidden background window for a browse session on the main thread —
 /// `WebviewWindowBuilder::build` requires it, and this handler runs on a tokio worker
-/// thread, unlike `open_launch_target_window`'s other two callers (the single-instance
-/// callback and the menu-event handler), which Tauri already runs on the main thread.
+/// thread, unlike `open_launch_target_window`'s other two callers (a forwarded
+/// second launch and the menu-event handler), which already run on the main thread.
 async fn open_hidden_workspace_window(
     app: tauri::AppHandle,
     target: LaunchTarget,

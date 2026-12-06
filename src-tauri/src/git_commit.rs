@@ -217,7 +217,7 @@ fn ahead_behind(repo: &gix::Repository, head: &gix::Head<'_>) -> Option<(usize, 
 
     let tracking =
         match repo.branch_remote_tracking_ref_name(ref_name, gix::remote::Direction::Fetch)? {
-            Ok(name) => name.into_owned(),
+            Ok(name) => name,
             Err(_) => return None,
         };
     let upstream_id = repo
@@ -626,15 +626,19 @@ fn reconcile_index(
     repo: &gix::Repository,
     updates: &[PendingIndexUpdate],
 ) -> Result<(), GitCommitError> {
+    // gix's open error doesn't expose the io::ErrorKind, so a missing index
+    // (fresh repo, nothing staged yet) is told apart from a corrupt one by
+    // checking the path once the open has failed.
     let mut index = match repo.open_index() {
         Ok(index) => index,
-        Err(gix::worktree::open_index::Error::IndexFile(gix::index::file::init::Error::Io(
-            io_error,
-        ))) if io_error.kind() == std::io::ErrorKind::NotFound => gix::index::File::from_state(
-            gix::index::State::new(repo.object_hash()),
-            repo.index_path(),
-        ),
-        Err(error) => return Err(GitCommitError::Git(error.to_string())),
+        Err(error) => match repo.index_path().try_exists() {
+            Ok(false) => gix::index::File::from_state(
+                gix::index::State::new(repo.object_hash()),
+                repo.index_path(),
+            ),
+            Ok(true) => return Err(GitCommitError::Git(error.to_string())),
+            Err(io_error) => return Err(GitCommitError::Workspace(WorkspaceError::Io(io_error))),
+        },
     };
 
     let mut needs_sort = false;
@@ -677,7 +681,9 @@ fn reconcile_index(
         .verify_entries()
         .map_err(|error| GitCommitError::Git(error.to_string()))?;
     index
-        .write(gix::index::write::Options::default())
+        // Leave the index file's mode to the process umask, which is what git
+        // itself does when core.sharedRepository is unset.
+        .write(gix::index::write::Options::default(), Default::default())
         .map_err(|error| GitCommitError::Git(error.to_string()))?;
     Ok(())
 }
