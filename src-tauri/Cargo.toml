@@ -29,7 +29,6 @@ serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 tauri = { version = "=2.11.2", features = [] }
 tauri-plugin-dialog = "=2.7.1"
-tauri-plugin-single-instance = "=2.4.2"
 thiserror = "=2.0.18"
 tokio = { version = "=1.53.3", features = ["fs", "io-util", "net", "process", "sync"] }
 tokio-tungstenite = "=0.29.0"

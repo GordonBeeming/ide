@@ -4,6 +4,7 @@ mod git_commit;
 mod git_sync;
 mod http_server;
 mod lsp;
+mod single_instance;
 mod workspace;
 mod workspace_index;
 
@@ -1627,6 +1628,13 @@ fn resolve_frontend_dist(resource_dir: Option<PathBuf>, manifest_dist: PathBuf) 
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // Runs before Tauri builds the config windows, so a launch that is handed to
+    // the running instance exits without flashing a window of its own.
+    let single_instance_socket = match claim_single_instance(&context.config().identifier) {
+        SingleInstance::Forwarded => std::process::exit(0),
+        SingleInstance::Primary(socket) => socket,
+    };
     let explicit_launch_target =
         resolve_explicit_launch_target().expect("failed to determine requested launch target");
     let browse_launch_requested = is_browse_launch();
@@ -1678,22 +1686,11 @@ pub fn run() {
     let http_state = app_state.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            match explicit_launch_target_from_args(&args) {
-                Ok(Some(target)) => {
-                    if let Err(error) = open_launch_target_window(app, target, true) {
-                        let _ = app.emit("app://error", error.to_string());
-                    }
-                }
-                Ok(None) => focus_first_window(app),
-                Err(error) => {
-                    let _ = app.emit("app://error", error.to_string());
-                    focus_first_window(app);
-                }
-            }
-        }))
         .manage(app_state)
         .setup(move |app| {
+            if let Some(socket) = &single_instance_socket {
+                listen_for_later_launches(app.handle(), socket);
+            }
             let recent_store_path = app
                 .path()
                 .app_data_dir()
@@ -2149,9 +2146,13 @@ pub fn run() {
             start_lsp,
             send_lsp_message
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building application")
         .run(|app, event| {
+            if let tauri::RunEvent::Exit = &event {
+                release_single_instance();
+            }
+
             // A browse launch hides the `main` window and opens no visible window, so a
             // dock-icon click reactivates an app with nothing to focus. Re-show + focus
             // `main` (only hidden, never destroyed) so the dock icon can always summon it.
@@ -3120,6 +3121,95 @@ where
     }
 }
 
+enum SingleInstance {
+    /// This process is the running instance. `None` when the socket couldn't be
+    /// used, in which case the app still starts, just without forwarding.
+    Primary(Option<PathBuf>),
+    /// Another instance took this launch's argv; this process should exit.
+    Forwarded,
+}
+
+// Keyed by bundle identifier, so the dev build (`com.gordonbeeming.ide.dev`)
+// and the installed app never forward launches into each other.
+fn claim_single_instance(identifier: &str) -> SingleInstance {
+    let socket = match single_instance::socket_path(identifier) {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!("single-instance: {error}");
+            return SingleInstance::Primary(None);
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd.to_string_lossy().into_owned(),
+        Err(error) => {
+            eprintln!("single-instance: could not read the working directory: {error}");
+            String::new()
+        }
+    };
+    let launch = single_instance::Forwarded {
+        cwd,
+        args: std::env::args().collect(),
+    };
+    match single_instance::notify_running(&socket, &launch) {
+        Ok(true) => SingleInstance::Forwarded,
+        Ok(false) => SingleInstance::Primary(Some(socket)),
+        // A socket we can't talk to shouldn't stop the app from starting.
+        Err(error) => {
+            eprintln!("single-instance: could not reach a running instance: {error}");
+            SingleInstance::Primary(None)
+        }
+    }
+}
+
+fn listen_for_later_launches(app: &tauri::AppHandle, socket: &Path) {
+    let listener_app = app.clone();
+    let listening = single_instance::listen(socket, move |forwarded| {
+        let main_thread_app = listener_app.clone();
+        // Opening a window needs the main thread; the listener runs on its own.
+        let dispatched = listener_app.run_on_main_thread(move || {
+            handle_second_instance(&main_thread_app, &forwarded.args);
+        });
+        if let Err(error) = dispatched {
+            let _ = listener_app.emit("app://error", error.to_string());
+        }
+    });
+    match listening {
+        Ok(_) => {
+            let _ = LISTENING_SOCKET.set(socket.to_path_buf());
+        }
+        Err(error) => {
+            eprintln!("single-instance: could not listen for later launches: {error}")
+        }
+    }
+}
+
+// Only the process that bound the socket removes it; a launch that failed to
+// listen must not delete the socket another instance is serving.
+static LISTENING_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn release_single_instance() {
+    if let Some(socket) = LISTENING_SOCKET.get() {
+        if let Err(error) = single_instance::cleanup(socket) {
+            eprintln!("single-instance: could not remove the socket on exit: {error}");
+        }
+    }
+}
+
+fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
+    match explicit_launch_target_from_args(args) {
+        Ok(Some(target)) => {
+            if let Err(error) = open_launch_target_window(app, target, true) {
+                let _ = app.emit("app://error", error.to_string());
+            }
+        }
+        Ok(None) => focus_first_window(app),
+        Err(error) => {
+            let _ = app.emit("app://error", error.to_string());
+            focus_first_window(app);
+        }
+    }
+}
+
 fn focus_first_window(app: &tauri::AppHandle) {
     if let Some(window) = active_window(app) {
         focus_window(&window);
@@ -3216,7 +3306,7 @@ fn open_launch_request_window(app: &tauri::AppHandle, request: OpenLaunchRequest
 fn explicit_launch_target_from_args(
     args: &[String],
 ) -> Result<Option<LaunchTarget>, std::io::Error> {
-    // The single-instance plugin forwards the *new* invocation's full argv, so
+    // A forwarded launch carries the *new* invocation's full argv, so
     // args[0] is the executable that received the request — which may be a
     // different build than this running instance (the installed binary
     // forwarding into a `tauri dev` process, or vice-versa). Drop it instead of
