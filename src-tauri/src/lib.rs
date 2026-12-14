@@ -3147,10 +3147,13 @@ fn claim_single_instance(identifier: &str) -> SingleInstance {
             String::new()
         }
     };
-    let launch = single_instance::Forwarded {
-        cwd,
-        args: std::env::args().collect(),
+    let Some(args) = utf8_args(std::env::args_os()) else {
+        // The handoff protocol carries text. Rather than alter a path, let
+        // this launch start on its own and resolve its arguments natively.
+        eprintln!("single-instance: an argument isn't valid UTF-8; starting without handoff");
+        return SingleInstance::Primary(None);
     };
+    let launch = single_instance::Forwarded { cwd, args };
     match single_instance::claim(&endpoint, &launch) {
         Ok(single_instance::Claim::Primary(primary)) => SingleInstance::Primary(Some(primary)),
         Ok(single_instance::Claim::Forwarded) => SingleInstance::Forwarded,
@@ -3160,6 +3163,10 @@ fn claim_single_instance(identifier: &str) -> SingleInstance {
             SingleInstance::Primary(None)
         }
     }
+}
+
+fn utf8_args(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    args.map(|arg| arg.into_string().ok()).collect()
 }
 
 // Kept for the life of the process: it holds the ownership lock, and only the
@@ -3193,8 +3200,8 @@ fn listen_for_later_launches(app: &tauri::AppHandle, primary: single_instance::P
 
 fn release_single_instance() {
     if let Some(owner) = SINGLE_INSTANCE_OWNER.get() {
-        if let Err(error) = owner.cleanup() {
-            eprintln!("single-instance: could not remove the socket on exit: {error}");
+        if let Err(error) = owner.shutdown() {
+            eprintln!("single-instance: could not shut down on exit: {error}");
         }
     }
 }
@@ -3356,6 +3363,20 @@ fn project_root_for_process_dir(process_dir: &std::path::Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn utf8_args_refuses_non_utf8_instead_of_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let good = vec![OsString::from("ide"), OsString::from("a b.md")];
+        assert_eq!(
+            super::utf8_args(good.into_iter()),
+            Some(vec!["ide".to_string(), "a b.md".to_string()])
+        );
+        let bad = vec![OsString::from("ide"), OsString::from_vec(vec![0xff, 0xfe])];
+        assert_eq!(super::utf8_args(bad.into_iter()), None);
+    }
+
     use super::*;
     use tempfile::tempdir;
 

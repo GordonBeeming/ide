@@ -14,11 +14,18 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
-use interprocess::local_socket::{prelude::*, ListenerOptions, Name, Stream};
+use interprocess::{
+    local_socket::{prelude::*, ConnectOptions, ListenerOptions, Name, Stream},
+    ConnectWaitMode,
+};
 
 /// A forwarded argv is a handful of paths; anything larger is not from us.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -30,6 +37,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// started listening yet (it takes the lock before Tauri finishes starting).
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
 const CONNECT_STEP: Duration = Duration::from_millis(50);
+
+/// Upper bound on the whole handoff, connect window included. Past it the
+/// launch starts on its own instead of hanging on an unresponsive primary.
+const DELIVERY_WAIT: Duration = Duration::from_secs(4);
+
+/// Sent back by the primary once it has the whole message. The secondary
+/// only exits after reading it, so a launch is never reported as handed over
+/// while its bytes are still in flight (a Windows pipe flushes in the
+/// background and an immediate exit can cut that short).
+const ACK: u8 = 0x06;
 
 const CWD_SEPARATOR: &str = "\0\0";
 const ARG_SEPARATOR: char = '\0';
@@ -70,12 +87,15 @@ pub struct Primary {
     endpoint: Endpoint,
 }
 
-/// A primary that is listening. Keep it alive for the life of the process.
+/// A primary that is listening. Dropping it (or calling
+/// [`Owner::shutdown`]) stops the listener before the lock is released.
 #[derive(Debug)]
 pub struct Owner {
-    _lock: File,
     endpoint: Endpoint,
-    _thread: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    // Declared last so it is released after the listener has stopped.
+    _lock: File,
 }
 
 pub fn endpoint(identifier: &str) -> io::Result<Endpoint> {
@@ -101,7 +121,7 @@ pub fn claim(endpoint: &Endpoint, launch: &Forwarded) -> io::Result<Claim> {
             endpoint: endpoint.clone(),
         })),
         Err(TryLockError::WouldBlock) => {
-            send_with_retry(&endpoint.socket, &payload)?;
+            deliver(&endpoint.socket, payload)?;
             Ok(Claim::Forwarded)
         }
         Err(TryLockError::Error(error)) => Err(error),
@@ -123,11 +143,16 @@ impl Primary {
             // leftover from a crashed holder and was cleared above.
             .try_overwrite(false)
             .create_sync()?;
-        let on_message = std::sync::Arc::new(on_message);
+        let on_message = Arc::new(on_message);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
                 for stream in listener.incoming() {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let stream = match stream {
                         Ok(stream) => stream,
                         Err(error) => {
@@ -138,7 +163,7 @@ impl Primary {
                     // Each launch is read on its own thread: named pipes have
                     // no read timeout, so a client that connects and stalls
                     // must not hold up the launches behind it.
-                    let on_message = std::sync::Arc::clone(&on_message);
+                    let on_message = Arc::clone(&on_message);
                     let spawned = std::thread::Builder::new()
                         .name("single-instance-read".into())
                         .spawn(move || match read_message(stream) {
@@ -153,17 +178,51 @@ impl Primary {
                 }
             })?;
         Ok(Owner {
-            _lock: self._lock,
             endpoint: self.endpoint,
-            _thread: thread,
+            stop,
+            thread: Mutex::new(Some(thread)),
+            _lock: self._lock,
         })
     }
 }
 
 impl Owner {
-    /// Removes the socket on a clean exit. The lock goes with the process.
-    pub fn cleanup(&self) -> io::Result<()> {
+    /// Stops accepting launches, waits for the listener thread to finish and
+    /// removes the socket. Safe to call more than once.
+    pub fn shutdown(&self) -> io::Result<()> {
+        if self.stop.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let thread = self
+            .thread
+            .lock()
+            .map_err(|_| io::Error::other("single-instance thread handle lock poisoned"))?
+            .take();
+        if let Some(thread) = thread {
+            // The accept loop blocks until a client arrives; connecting is
+            // what lets it see the stop flag. If nobody can connect, the
+            // listener is already gone and there is nothing to join.
+            match Stream::connect(self.endpoint.socket.name()?) {
+                Ok(wake) => {
+                    drop(wake);
+                    thread
+                        .join()
+                        .map_err(|_| io::Error::other("single-instance listener panicked"))?;
+                }
+                Err(error) => {
+                    eprintln!("single-instance: could not wake the listener to stop it: {error}")
+                }
+            }
+        }
         platform::remove_stale_socket(&self.endpoint.socket)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            eprintln!("single-instance: could not shut down cleanly: {error}");
+        }
     }
 }
 
@@ -216,53 +275,109 @@ fn decode(bytes: &[u8]) -> io::Result<Forwarded> {
     })
 }
 
+/// Runs the handoff on a helper thread so a primary that accepts but never
+/// answers can't hang this launch: past [`DELIVERY_WAIT`] it gives up and the
+/// caller starts normally.
+fn deliver(socket: &SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+    let socket = socket.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("single-instance-send".into())
+        .spawn(move || {
+            // The receiver is gone only when the wait below timed out, and
+            // that error has already been returned to the caller.
+            let _ = tx.send(send_with_retry(&socket, &payload));
+        })?;
+    match rx.recv_timeout(DELIVERY_WAIT) {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the running instance did not confirm the launch",
+        )),
+    }
+}
+
 fn send_with_retry(socket: &SocketAddr, payload: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_WAIT;
-    loop {
-        match Stream::connect(socket.name()?) {
-            Ok(mut stream) => {
-                stream.write_all(payload)?;
-                stream.flush()?;
-                // Dropping the stream closes it, which the reader sees as EOF
-                // on both Unix sockets and named pipes.
-                return Ok(());
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) && Instant::now() < deadline =>
-            {
+    let mut stream = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt = ConnectOptions::new()
+            .name(socket.name()?)
+            // Bounds the wait on a busy pipe or socket; Windows returns
+            // "busy" straight away and the loop retries inside the window.
+            .wait_mode(ConnectWaitMode::Timeout(remaining.max(CONNECT_STEP)))
+            .connect_sync();
+        match attempt {
+            Ok(stream) => break stream,
+            Err(error) if is_retryable(&error) && Instant::now() < deadline => {
                 std::thread::sleep(CONNECT_STEP);
             }
             Err(error) => return Err(error),
         }
+    };
+    let length = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "launch message is too large"))?;
+    stream.write_all(&length.to_le_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()?;
+    let mut ack = [0u8; 1];
+    stream.read_exact(&mut ack)?;
+    if ack[0] != ACK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the running instance sent an unexpected reply",
+        ));
     }
+    Ok(())
 }
 
-fn read_message(stream: Stream) -> io::Result<Forwarded> {
+/// The primary holds the lock but isn't listening yet, or its pipe is busy
+/// with another launch.
+fn is_retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ResourceBusy
+    )
+}
+
+fn read_message(mut stream: Stream) -> io::Result<Forwarded> {
     match stream.set_recv_timeout(Some(READ_TIMEOUT)) {
         Ok(()) => {}
-        // macOS answers EINVAL when the peer has already written and closed,
-        // the usual case for a launch that hands off and exits. Everything it
-        // sent is buffered, so the read below can't stall.
+        // macOS answers EINVAL when the peer has already closed its end.
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
         // Named pipes have no read timeout; the listener reads each launch on
         // its own thread so a stalled client only ties up that thread.
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
         Err(error) => return Err(error),
     }
-    let mut bytes = Vec::new();
-    stream
-        .take(MAX_MESSAGE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_MESSAGE_BYTES {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > MAX_MESSAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "single-instance message is too large",
         ));
     }
-    decode(&bytes)
+    let mut bytes = vec![0u8; length];
+    stream.read_exact(&mut bytes)?;
+    let message = decode(&bytes)?;
+    stream.write_all(&[ACK])?;
+    stream.flush()?;
+    Ok(message)
+}
+
+/// FNV-1a: stable across Rust releases and builds, unlike `DefaultHasher`,
+/// so every build of the app derives the same pipe name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stable_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 #[cfg(unix)]
@@ -280,30 +395,47 @@ mod platform {
     const DIR_NAME: &str = "ide-si";
 
     pub(super) fn endpoint(identifier: &str) -> io::Result<Endpoint> {
-        endpoint_in(&base_dir()?, identifier)
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$HOME is not set"))?;
+        endpoint_for_home(&home, Path::new("/tmp"), identifier)
     }
 
     /// Anchored on `$HOME` rather than `$TMPDIR` or `$XDG_RUNTIME_DIR`: those
     /// are missing in some launch environments (sanitised shells, sudo, ssh),
     /// and two launches that disagree on the directory never find each other.
-    fn base_dir() -> io::Result<PathBuf> {
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "$HOME is not set"))?;
-        Ok(if cfg!(target_os = "macos") {
+    /// A home path too long for `sun_path` falls back to a per-uid directory
+    /// under `short_base`; it gets the same 0700 and owner checks, so a
+    /// squatter there can only stop the handoff, never receive it.
+    pub(super) fn endpoint_for_home(
+        home: &Path,
+        short_base: &Path,
+        identifier: &str,
+    ) -> io::Result<Endpoint> {
+        let cache = if cfg!(target_os = "macos") {
             home.join("Library/Caches")
         } else {
             home.join(".cache")
-        })
+        };
+        match endpoint_in(&cache, identifier) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                let uid = std::fs::metadata(home)?.uid();
+                endpoint_at(short_base.join(format!("{DIR_NAME}-{uid}")), identifier)
+            }
+            result => result,
+        }
     }
 
     pub(super) fn endpoint_in(base: &Path, identifier: &str) -> io::Result<Endpoint> {
-        let dir = base.join(DIR_NAME);
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        verify_dir(&dir)?;
+        endpoint_at(base.join(DIR_NAME), identifier)
+    }
+
+    fn endpoint_at(dir: PathBuf, identifier: &str) -> io::Result<Endpoint> {
         let stem = identifier.replace(['.', '-'], "_");
         let socket = dir.join(format!("{stem}.sock"));
+        // Checked before anything is created, so a too-long path leaves no
+        // directory behind.
         if socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -313,6 +445,8 @@ mod platform {
                 ),
             ));
         }
+        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        verify_dir(&dir)?;
         Ok(Endpoint {
             lock_path: dir.join(format!("{stem}.lock")),
             socket: SocketAddr::Path(socket),
@@ -387,22 +521,22 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Endpoint, SocketAddr};
+    use super::{stable_hash, Endpoint, SocketAddr};
     use std::{fs::File, io, path::Path, path::PathBuf};
 
     /// `%LOCALAPPDATA%` is per-user by ACL, so the lock lives there. The pipe
-    /// name carries the user name so two accounts on one machine never meet.
+    /// name is keyed on that directory rather than `USERNAME`, because a local
+    /// and a domain account can share a short name but never a profile.
     pub(super) fn endpoint(identifier: &str) -> io::Result<Endpoint> {
         let local = std::env::var_os("LOCALAPPDATA")
             .filter(|dir| !dir.is_empty())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "%LOCALAPPDATA% is not set"))?;
-        let user = std::env::var("USERNAME")
-            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error))?;
+        let account = stable_hash(local.as_encoded_bytes());
         let dir = PathBuf::from(local).join(identifier);
         std::fs::create_dir_all(&dir)?;
         Ok(Endpoint {
             lock_path: dir.join("single-instance.lock"),
-            socket: SocketAddr::Pipe(format!("{identifier}-{user}-si")),
+            socket: SocketAddr::Pipe(format!("{identifier}-{account:016x}-si")),
         })
     }
 
@@ -446,6 +580,26 @@ mod tests {
         Endpoint {
             lock_path: dir.join(format!("{identifier}.lock")),
             socket: SocketAddr::Pipe(unique),
+        }
+    }
+
+    /// Other tests in this binary spawn child processes, and a fork briefly
+    /// shares every open fd (the lock included) until the child execs. So a
+    /// lock that was just released can look held for a moment.
+    fn wait_until_lock_is_free(endpoint: &Endpoint) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&endpoint.lock_path)
+                .unwrap();
+            if lock.try_lock().is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "lock was never released");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -571,6 +725,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(dir.path(), "com.example.handover");
         drop(primary(claim(&endpoint, &message("/", &[])).unwrap()));
+        wait_until_lock_is_free(&endpoint);
         assert!(matches!(
             claim(&endpoint, &message("/", &[])).unwrap(),
             Claim::Primary(_)
@@ -606,9 +761,11 @@ mod tests {
             .unwrap();
 
         let mut raw = Stream::connect(endpoint.socket.name().unwrap()).unwrap();
-        let huge = vec![b'x'; MAX_MESSAGE_BYTES + 10];
-        // The listener hangs up at the cap, so the write may fail part way.
-        let _ = raw.write_all(&huge);
+        let claimed = (MAX_MESSAGE_BYTES as u32 + 10).to_le_bytes();
+        raw.write_all(&claimed).unwrap();
+        // The listener rejects the header and hangs up without an ack.
+        let mut reply = [0u8; 1];
+        assert!(raw.read_exact(&mut reply).is_err());
         drop(raw);
 
         let sent = message("/", &["ide"]);
@@ -635,6 +792,53 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sent);
     }
 
+    #[test]
+    fn gives_up_on_a_primary_that_never_acknowledges() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.noack");
+        let _holder = primary(claim(&endpoint, &message("/", &[])).unwrap());
+        // Something listens at the address but never answers.
+        let listener = ListenerOptions::new()
+            .name(endpoint.socket.name().unwrap())
+            .create_sync()
+            .unwrap();
+        let _silent = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(1).collect();
+            std::thread::sleep(DELIVERY_WAIT * 2);
+            drop(held);
+        });
+
+        let started = Instant::now();
+        let error = claim(&endpoint, &message("/", &["ide"])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < DELIVERY_WAIT + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dropping_the_owner_stops_listening_and_releases_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.shutdown");
+        let owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
+            .listen(|_| {})
+            .unwrap();
+        drop(owner);
+
+        assert!(Stream::connect(endpoint.socket.name().unwrap()).is_err());
+        wait_until_lock_is_free(&endpoint);
+        assert!(matches!(
+            claim(&endpoint, &message("/", &[])).unwrap(),
+            Claim::Primary(_)
+        ));
+    }
+
+    #[test]
+    fn stable_hash_does_not_change_between_builds() {
+        // FNV-1a reference values; a change here would split launches across
+        // app versions onto different pipe names.
+        assert_eq!(stable_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(stable_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
     #[cfg(unix)]
     mod unix {
         use super::*;
@@ -658,6 +862,24 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let deep = dir.path().join("d".repeat(100));
             assert!(platform::endpoint_in(&deep, "com.example").is_err());
+        }
+
+        #[test]
+        fn long_home_falls_back_to_a_short_per_user_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("h".repeat(90));
+            std::fs::create_dir_all(&home).unwrap();
+            let short = tempfile::tempdir().unwrap();
+            let endpoint =
+                platform::endpoint_for_home(&home, short.path(), "com.example.longhome").unwrap();
+            let SocketAddr::Path(socket) = &endpoint.socket else {
+                panic!("expected a socket path");
+            };
+            let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&home).unwrap());
+            assert!(socket.starts_with(short.path().join(format!("ide-si-{uid}"))));
+            // Nothing was left half-created under the long home.
+            assert!(!home.join(".cache/ide-si").exists());
+            assert!(!home.join("Library/Caches/ide-si").exists());
         }
 
         #[test]
@@ -734,7 +956,7 @@ mod tests {
                 .listen(|_| {})
                 .unwrap();
             assert!(socket.exists());
-            owner.cleanup().unwrap();
+            owner.shutdown().unwrap();
             assert!(!socket.exists());
         }
     }
