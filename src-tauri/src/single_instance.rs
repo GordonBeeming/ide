@@ -42,6 +42,10 @@ const CONNECT_STEP: Duration = Duration::from_millis(50);
 /// launch starts on its own instead of hanging on an unresponsive primary.
 const DELIVERY_WAIT: Duration = Duration::from_secs(4);
 
+/// How long shutdown waits to reach its own listener. Bounded because a
+/// Windows connect to a busy pipe would otherwise wait forever, hanging exit.
+const WAKE_WAIT: Duration = Duration::from_secs(1);
+
 /// Sent back by the primary once it has the whole message. The secondary
 /// only exits after reading it, so a launch is never reported as handed over
 /// while its bytes are still in flight (a Windows pipe flushes in the
@@ -202,7 +206,7 @@ impl Owner {
             // The accept loop blocks until a client arrives; connecting is
             // what lets it see the stop flag. If nobody can connect, the
             // listener is already gone and there is nothing to join.
-            match Stream::connect(self.endpoint.socket.name()?) {
+            match connect_bounded(&self.endpoint.socket, WAKE_WAIT) {
                 Ok(wake) => {
                     drop(wake);
                     thread
@@ -297,16 +301,20 @@ fn deliver(socket: &SocketAddr, payload: Vec<u8>) -> io::Result<()> {
     }
 }
 
+fn connect_bounded(socket: &SocketAddr, wait: Duration) -> io::Result<Stream> {
+    ConnectOptions::new()
+        .name(socket.name()?)
+        .wait_mode(ConnectWaitMode::Timeout(wait))
+        .connect_sync()
+}
+
 fn send_with_retry(socket: &SocketAddr, payload: &[u8]) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_WAIT;
     let mut stream = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let attempt = ConnectOptions::new()
-            .name(socket.name()?)
-            // Bounds the wait on a busy pipe or socket; Windows returns
-            // "busy" straight away and the loop retries inside the window.
-            .wait_mode(ConnectWaitMode::Timeout(remaining.max(CONNECT_STEP)))
-            .connect_sync();
+        // Bounds the wait on a busy pipe or socket; Windows returns "busy"
+        // straight away and the loop retries inside the window.
+        let attempt = connect_bounded(socket, remaining.max(CONNECT_STEP));
         match attempt {
             Ok(stream) => break stream,
             Err(error) if is_retryable(&error) && Instant::now() < deadline => {
@@ -760,7 +768,7 @@ mod tests {
             })
             .unwrap();
 
-        let mut raw = Stream::connect(endpoint.socket.name().unwrap()).unwrap();
+        let mut raw = connect_bounded(&endpoint.socket, Duration::from_secs(2)).unwrap();
         let claimed = (MAX_MESSAGE_BYTES as u32 + 10).to_le_bytes();
         raw.write_all(&claimed).unwrap();
         // The listener rejects the header and hangs up without an ack.
@@ -785,7 +793,7 @@ mod tests {
             .unwrap();
 
         // Connected, never writes, never closes for the rest of the test.
-        let _stalled = Stream::connect(endpoint.socket.name().unwrap()).unwrap();
+        let _stalled = connect_bounded(&endpoint.socket, Duration::from_secs(2)).unwrap();
 
         let sent = message("/", &["ide", "after-stall.md"]);
         assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
@@ -823,7 +831,7 @@ mod tests {
             .unwrap();
         drop(owner);
 
-        assert!(Stream::connect(endpoint.socket.name().unwrap()).is_err());
+        assert!(connect_bounded(&endpoint.socket, Duration::from_millis(500)).is_err());
         wait_until_lock_is_free(&endpoint);
         assert!(matches!(
             claim(&endpoint, &message("/", &[])).unwrap(),
