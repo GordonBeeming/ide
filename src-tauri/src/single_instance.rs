@@ -23,7 +23,9 @@ use std::{
 };
 
 use interprocess::{
-    local_socket::{prelude::*, ConnectOptions, ListenerOptions, Name, Stream},
+    local_socket::{
+        prelude::*, ConnectOptions, ListenerNonblockingMode, ListenerOptions, Name, Stream,
+    },
     ConnectWaitMode,
 };
 
@@ -42,9 +44,8 @@ const CONNECT_STEP: Duration = Duration::from_millis(50);
 /// launch starts on its own instead of hanging on an unresponsive primary.
 const DELIVERY_WAIT: Duration = Duration::from_secs(4);
 
-/// How long shutdown waits to reach its own listener. Bounded because a
-/// Windows connect to a busy pipe would otherwise wait forever, hanging exit.
-const WAKE_WAIT: Duration = Duration::from_secs(1);
+/// How often the accept loop checks for new launches and for shutdown.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// Sent back by the primary once it has the whole message. The secondary
 /// only exits after reading it, so a launch is never reported as handed over
@@ -146,6 +147,10 @@ impl Primary {
             // Only the lock holder gets here, so anything at the address is a
             // leftover from a crashed holder and was cleared above.
             .try_overwrite(false)
+            // Accept polls instead of blocking, so shutdown only has to set a
+            // flag. Waking a blocked accept with a dummy connection proved
+            // unreliable on Windows named pipes. Accepted streams still block.
+            .nonblocking(ListenerNonblockingMode::Accept)
             .create_sync()?;
         let on_message = Arc::new(on_message);
         let stop = Arc::new(AtomicBool::new(false));
@@ -153,14 +158,16 @@ impl Primary {
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    if thread_stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let stream = match stream {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let stream = match listener.accept() {
                         Ok(stream) => stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(ACCEPT_POLL);
+                            continue;
+                        }
                         Err(error) => {
                             eprintln!("single-instance: failed to accept a launch: {error}");
+                            std::thread::sleep(ACCEPT_POLL);
                             continue;
                         }
                     };
@@ -203,20 +210,10 @@ impl Owner {
             .map_err(|_| io::Error::other("single-instance thread handle lock poisoned"))?
             .take();
         if let Some(thread) = thread {
-            // The accept loop blocks until a client arrives; connecting is
-            // what lets it see the stop flag. If nobody can connect, the
-            // listener is already gone and there is nothing to join.
-            match connect_bounded(&self.endpoint.socket, WAKE_WAIT) {
-                Ok(wake) => {
-                    drop(wake);
-                    thread
-                        .join()
-                        .map_err(|_| io::Error::other("single-instance listener panicked"))?;
-                }
-                Err(error) => {
-                    eprintln!("single-instance: could not wake the listener to stop it: {error}")
-                }
-            }
+            // The accept loop sees the flag within one poll interval.
+            thread
+                .join()
+                .map_err(|_| io::Error::other("single-instance listener panicked"))?;
         }
         platform::remove_stale_socket(&self.endpoint.socket)
     }
@@ -593,20 +590,15 @@ mod tests {
 
     /// Other tests in this binary spawn child processes, and a fork briefly
     /// shares every open fd (the lock included) until the child execs. So a
-    /// lock that was just released can look held for a moment.
-    fn wait_until_lock_is_free(endpoint: &Endpoint) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+    /// lock that was just released can look held for a moment; retry the
+    /// claim until it wins.
+    fn claim_primary_eventually(endpoint: &Endpoint) -> Primary {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&endpoint.lock_path)
-                .unwrap();
-            if lock.try_lock().is_ok() {
-                return;
+            if let Ok(Claim::Primary(primary)) = claim(endpoint, &message("/", &[])) {
+                return primary;
             }
-            assert!(Instant::now() < deadline, "lock was never released");
+            assert!(Instant::now() < deadline, "never became primary");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -733,11 +725,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(dir.path(), "com.example.handover");
         drop(primary(claim(&endpoint, &message("/", &[])).unwrap()));
-        wait_until_lock_is_free(&endpoint);
-        assert!(matches!(
-            claim(&endpoint, &message("/", &[])).unwrap(),
-            Claim::Primary(_)
-        ));
+        claim_primary_eventually(&endpoint);
     }
 
     #[test]
@@ -832,11 +820,7 @@ mod tests {
         drop(owner);
 
         assert!(connect_bounded(&endpoint.socket, Duration::from_millis(500)).is_err());
-        wait_until_lock_is_free(&endpoint);
-        assert!(matches!(
-            claim(&endpoint, &message("/", &[])).unwrap(),
-            Claim::Primary(_)
-        ));
+        claim_primary_eventually(&endpoint);
     }
 
     #[test]
