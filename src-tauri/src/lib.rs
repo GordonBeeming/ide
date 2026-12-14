@@ -1631,9 +1631,9 @@ pub fn run() {
     let context = tauri::generate_context!();
     // Runs before Tauri builds the config windows, so a launch that is handed to
     // the running instance exits without flashing a window of its own.
-    let single_instance_socket = match claim_single_instance(&context.config().identifier) {
+    let single_instance_primary = match claim_single_instance(&context.config().identifier) {
         SingleInstance::Forwarded => std::process::exit(0),
-        SingleInstance::Primary(socket) => socket,
+        SingleInstance::Primary(primary) => primary,
     };
     let explicit_launch_target =
         resolve_explicit_launch_target().expect("failed to determine requested launch target");
@@ -1688,8 +1688,8 @@ pub fn run() {
     tauri::Builder::default()
         .manage(app_state)
         .setup(move |app| {
-            if let Some(socket) = &single_instance_socket {
-                listen_for_later_launches(app.handle(), socket);
+            if let Some(primary) = single_instance_primary {
+                listen_for_later_launches(app.handle(), primary);
             }
             let recent_store_path = app
                 .path()
@@ -3122,20 +3122,21 @@ where
 }
 
 enum SingleInstance {
-    /// This process is the running instance. `None` when the socket couldn't be
-    /// used, in which case the app still starts, just without forwarding.
-    Primary(Option<PathBuf>),
-    /// Another instance took this launch's argv; this process should exit.
+    /// This process is the running instance. `None` when single-instance
+    /// couldn't be used safely, in which case the app still starts, just
+    /// without forwarding.
+    Primary(Option<single_instance::Primary>),
+    /// The running instance took this launch's argv; this process should exit.
     Forwarded,
 }
 
 // Keyed by bundle identifier, so the dev build (`com.gordonbeeming.ide.dev`)
 // and the installed app never forward launches into each other.
 fn claim_single_instance(identifier: &str) -> SingleInstance {
-    let socket = match single_instance::socket_path(identifier) {
-        Ok(socket) => socket,
+    let endpoint = match single_instance::endpoint(identifier) {
+        Ok(endpoint) => endpoint,
         Err(error) => {
-            eprintln!("single-instance: {error}");
+            eprintln!("single-instance: disabled for this launch: {error}");
             return SingleInstance::Primary(None);
         }
     };
@@ -3150,20 +3151,25 @@ fn claim_single_instance(identifier: &str) -> SingleInstance {
         cwd,
         args: std::env::args().collect(),
     };
-    match single_instance::notify_running(&socket, &launch) {
-        Ok(true) => SingleInstance::Forwarded,
-        Ok(false) => SingleInstance::Primary(Some(socket)),
-        // A socket we can't talk to shouldn't stop the app from starting.
+    match single_instance::claim(&endpoint, &launch) {
+        Ok(single_instance::Claim::Primary(primary)) => SingleInstance::Primary(Some(primary)),
+        Ok(single_instance::Claim::Forwarded) => SingleInstance::Forwarded,
+        // Starting a second copy beats exiting without opening what was asked.
         Err(error) => {
-            eprintln!("single-instance: could not reach a running instance: {error}");
+            eprintln!("single-instance: starting without handoff: {error}");
             SingleInstance::Primary(None)
         }
     }
 }
 
-fn listen_for_later_launches(app: &tauri::AppHandle, socket: &Path) {
+// Kept for the life of the process: it holds the ownership lock, and only the
+// owner removes the socket on exit.
+static SINGLE_INSTANCE_OWNER: std::sync::OnceLock<single_instance::Owner> =
+    std::sync::OnceLock::new();
+
+fn listen_for_later_launches(app: &tauri::AppHandle, primary: single_instance::Primary) {
     let listener_app = app.clone();
-    let listening = single_instance::listen(socket, move |forwarded| {
+    let listening = primary.listen(move |forwarded| {
         let main_thread_app = listener_app.clone();
         // Opening a window needs the main thread; the listener runs on its own.
         let dispatched = listener_app.run_on_main_thread(move || {
@@ -3174,8 +3180,10 @@ fn listen_for_later_launches(app: &tauri::AppHandle, socket: &Path) {
         }
     });
     match listening {
-        Ok(_) => {
-            let _ = LISTENING_SOCKET.set(socket.to_path_buf());
+        Ok(owner) => {
+            if SINGLE_INSTANCE_OWNER.set(owner).is_err() {
+                eprintln!("single-instance: listener was started twice");
+            }
         }
         Err(error) => {
             eprintln!("single-instance: could not listen for later launches: {error}")
@@ -3183,13 +3191,9 @@ fn listen_for_later_launches(app: &tauri::AppHandle, socket: &Path) {
     }
 }
 
-// Only the process that bound the socket removes it; a launch that failed to
-// listen must not delete the socket another instance is serving.
-static LISTENING_SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
 fn release_single_instance() {
-    if let Some(socket) = LISTENING_SOCKET.get() {
-        if let Err(error) = single_instance::cleanup(socket) {
+    if let Some(owner) = SINGLE_INSTANCE_OWNER.get() {
+        if let Err(error) = owner.cleanup() {
             eprintln!("single-instance: could not remove the socket on exit: {error}");
         }
     }

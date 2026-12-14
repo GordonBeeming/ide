@@ -21,12 +21,13 @@ gix = { version = "=0.91.0", default-features = false, features = [
   "status",
 ] }
 ignore = "=0.4.25"
+interprocess = { version = "=2.4.10", default-features = false }
 # gix-date allows newer jiff 0.2.x releases, but 0.2.25+ records optional
 # defmt/proc-macro-error2 packages in Cargo.lock and trips cargo-audit.
 jiff = "=0.2.24"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.150"
+serde_json = "=1.0.157"
 tauri = { version = "=2.11.2", features = [] }
 tauri-plugin-dialog = "=2.7.1"
 thiserror = "=2.0.18"
