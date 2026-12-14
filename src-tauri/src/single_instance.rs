@@ -114,7 +114,7 @@ impl Primary {
     /// must hop to it themselves.
     pub fn listen<F>(self, on_message: F) -> io::Result<Owner>
     where
-        F: Fn(Forwarded) + Send + 'static,
+        F: Fn(Forwarded) + Send + Sync + 'static,
     {
         platform::remove_stale_socket(&self.endpoint.socket)?;
         let listener = ListenerOptions::new()
@@ -123,15 +123,32 @@ impl Primary {
             // leftover from a crashed holder and was cleared above.
             .try_overwrite(false)
             .create_sync()?;
+        let on_message = std::sync::Arc::new(on_message);
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    match stream.and_then(read_message) {
-                        Ok(message) => on_message(message),
+                    let stream = match stream {
+                        Ok(stream) => stream,
                         Err(error) => {
-                            eprintln!("single-instance: ignored a launch message: {error}")
+                            eprintln!("single-instance: failed to accept a launch: {error}");
+                            continue;
                         }
+                    };
+                    // Each launch is read on its own thread: named pipes have
+                    // no read timeout, so a client that connects and stalls
+                    // must not hold up the launches behind it.
+                    let on_message = std::sync::Arc::clone(&on_message);
+                    let spawned = std::thread::Builder::new()
+                        .name("single-instance-read".into())
+                        .spawn(move || match read_message(stream) {
+                            Ok(message) => on_message(message),
+                            Err(error) => {
+                                eprintln!("single-instance: ignored a launch message: {error}")
+                            }
+                        });
+                    if let Err(error) = spawned {
+                        eprintln!("single-instance: could not read a launch: {error}");
                     }
                 }
             })?;
@@ -230,6 +247,9 @@ fn read_message(stream: Stream) -> io::Result<Forwarded> {
         // the usual case for a launch that hands off and exits. Everything it
         // sent is buffered, so the read below can't stall.
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+        // Named pipes have no read timeout; the listener reads each launch on
+        // its own thread so a stalled client only ties up that thread.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
         Err(error) => return Err(error),
     }
     let mut bytes = Vec::new();
@@ -592,6 +612,25 @@ mod tests {
         drop(raw);
 
         let sent = message("/", &["ide"]);
+        assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_stalled_client_does_not_block_later_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.stall");
+        let (tx, rx) = mpsc::channel();
+        let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
+            .listen(move |forwarded| {
+                let _ = tx.send(forwarded);
+            })
+            .unwrap();
+
+        // Connected, never writes, never closes for the rest of the test.
+        let _stalled = Stream::connect(endpoint.socket.name().unwrap()).unwrap();
+
+        let sent = message("/", &["ide", "after-stall.md"]);
         assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sent);
     }
