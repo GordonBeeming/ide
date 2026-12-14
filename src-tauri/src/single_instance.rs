@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
@@ -43,6 +43,11 @@ const CONNECT_STEP: Duration = Duration::from_millis(50);
 /// Upper bound on the whole handoff, connect window included. Past it the
 /// launch starts on its own instead of hanging on an unresponsive primary.
 const DELIVERY_WAIT: Duration = Duration::from_secs(4);
+
+/// Most launches read concurrently. Named pipes have no read timeout, so a
+/// peer that connects and sends nothing holds its reader until it hangs up;
+/// past this many, new connections are refused rather than piling up threads.
+const MAX_READERS: usize = 8;
 
 /// How often the accept loop checks for new launches and for shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
@@ -166,6 +171,7 @@ impl Primary {
         let on_message = Arc::new(on_message);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let readers = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
@@ -185,16 +191,28 @@ impl Primary {
                     // Each launch is read on its own thread: named pipes have
                     // no read timeout, so a client that connects and stalls
                     // must not hold up the launches behind it.
+                    if readers.fetch_add(1, Ordering::SeqCst) >= MAX_READERS {
+                        readers.fetch_sub(1, Ordering::SeqCst);
+                        eprintln!(
+                            "single-instance: refused a launch, {MAX_READERS} are already being read"
+                        );
+                        continue;
+                    }
                     let on_message = Arc::clone(&on_message);
+                    let reader_count = Arc::clone(&readers);
                     let spawned = std::thread::Builder::new()
                         .name("single-instance-read".into())
-                        .spawn(move || match read_message(stream) {
-                            Ok(message) => on_message(message),
-                            Err(error) => {
-                                eprintln!("single-instance: ignored a launch message: {error}")
+                        .spawn(move || {
+                            match read_message(stream) {
+                                Ok(message) => on_message(message),
+                                Err(error) => {
+                                    eprintln!("single-instance: ignored a launch message: {error}")
+                                }
                             }
+                            reader_count.fetch_sub(1, Ordering::SeqCst);
                         });
                     if let Err(error) = spawned {
+                        readers.fetch_sub(1, Ordering::SeqCst);
                         eprintln!("single-instance: could not read a launch: {error}");
                     }
                 }
@@ -903,6 +921,31 @@ mod tests {
 
         assert!(connect_bounded(&endpoint.socket, Duration::from_millis(500)).is_err());
         claim_primary_eventually(&endpoint);
+    }
+
+    #[test]
+    fn stalled_clients_cannot_exhaust_readers_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.flood");
+        let (tx, rx) = mpsc::channel();
+        let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
+            .listen(move |forwarded| {
+                let _ = tx.send(forwarded);
+            })
+            .unwrap();
+
+        // More stalled peers than readers; the extras are refused, not queued.
+        let stalled: Vec<_> = (0..MAX_READERS + 4)
+            .filter_map(|_| connect_bounded(&endpoint.socket, Duration::from_secs(2)).ok())
+            .collect();
+        std::thread::sleep(ACCEPT_POLL * 4);
+        // Once they hang up their readers are freed and handoffs work again.
+        drop(stalled);
+        std::thread::sleep(ACCEPT_POLL * 4);
+
+        let sent = message("/", &["ide", "after-flood.md"]);
+        assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sent);
     }
 
     #[cfg(unix)]
