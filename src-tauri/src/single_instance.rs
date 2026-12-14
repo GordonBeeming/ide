@@ -73,8 +73,11 @@ pub struct Endpoint {
 enum SocketAddr {
     #[cfg_attr(windows, allow(dead_code))]
     Path(PathBuf),
+    /// A file in the private per-user directory holding the pipe name the
+    /// primary chose. The name is random per run, so another account can't
+    /// pre-create it; reading it requires access to this user's directory.
     #[cfg_attr(unix, allow(dead_code))]
-    Pipe(String),
+    PipeFile(PathBuf),
 }
 
 #[derive(Debug)]
@@ -121,10 +124,16 @@ pub fn claim(endpoint: &Endpoint, launch: &Forwarded) -> io::Result<Claim> {
         .open(&endpoint.lock_path)?;
     platform::verify_lock_file(&endpoint.lock_path, &lock)?;
     match lock.try_lock() {
-        Ok(()) => Ok(Claim::Primary(Primary {
-            _lock: lock,
-            endpoint: endpoint.clone(),
-        })),
+        Ok(()) => {
+            // Cleared as soon as ownership is won, not when listening starts
+            // later, so a secondary arriving in between never reads an
+            // address left by a crashed primary.
+            platform::remove_stale_socket(&endpoint.socket)?;
+            Ok(Claim::Primary(Primary {
+                _lock: lock,
+                endpoint: endpoint.clone(),
+            }))
+        }
         Err(TryLockError::WouldBlock) => {
             deliver(&endpoint.socket, payload)?;
             Ok(Claim::Forwarded)
@@ -142,8 +151,9 @@ impl Primary {
         F: Fn(Forwarded) + Send + Sync + 'static,
     {
         platform::remove_stale_socket(&self.endpoint.socket)?;
+        let bind = platform::bind_name(&self.endpoint.socket)?;
         let listener = ListenerOptions::new()
-            .name(self.endpoint.socket.name()?)
+            .name(bind.name()?)
             // Only the lock holder gets here, so anything at the address is a
             // leftover from a crashed holder and was cleared above.
             .try_overwrite(false)
@@ -152,6 +162,7 @@ impl Primary {
             // unreliable on Windows named pipes. Accepted streams still block.
             .nonblocking(ListenerNonblockingMode::Accept)
             .create_sync()?;
+        platform::publish(&self.endpoint.socket, &bind)?;
         let on_message = Arc::new(on_message);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -228,14 +239,38 @@ impl Drop for Owner {
 }
 
 impl SocketAddr {
-    fn name(&self) -> io::Result<Name<'_>> {
+    /// The address a secondary connects to. For a pipe this reads the name
+    /// the primary published; a missing file means it isn't listening yet.
+    fn name(&self) -> io::Result<Name<'static>> {
         match self {
-            SocketAddr::Path(path) => path
+            SocketAddr::Path(path) => BindName::Path(path.clone()).name(),
+            SocketAddr::PipeFile(file) => {
+                BindName::Pipe(std::fs::read_to_string(file)?.trim().to_string()).name()
+            }
+        }
+    }
+}
+
+/// The concrete address a primary binds to.
+#[derive(Debug)]
+enum BindName {
+    #[cfg_attr(windows, allow(dead_code))]
+    Path(PathBuf),
+    #[cfg_attr(unix, allow(dead_code))]
+    Pipe(String),
+}
+
+impl BindName {
+    fn name(&self) -> io::Result<Name<'static>> {
+        match self {
+            BindName::Path(path) => Ok(path
                 .as_os_str()
-                .to_fs_name::<interprocess::local_socket::GenericFilePath>(),
-            SocketAddr::Pipe(pipe) => pipe
+                .to_fs_name::<interprocess::local_socket::GenericFilePath>()?
+                .into_owned()),
+            BindName::Pipe(pipe) => Ok(pipe
                 .as_str()
-                .to_ns_name::<interprocess::local_socket::GenericNamespaced>(),
+                .to_ns_name::<interprocess::local_socket::GenericNamespaced>()?
+                .into_owned()),
         }
     }
 }
@@ -376,18 +411,9 @@ fn read_message(mut stream: Stream) -> io::Result<Forwarded> {
     Ok(message)
 }
 
-/// FNV-1a: stable across Rust releases and builds, unlike `DefaultHasher`,
-/// so every build of the app derives the same pipe name.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 #[cfg(unix)]
 mod platform {
-    use super::{Endpoint, SocketAddr};
+    use super::{BindName, Endpoint, SocketAddr};
     use std::{
         fs::{DirBuilder, File},
         io,
@@ -425,7 +451,7 @@ mod platform {
         };
         match endpoint_in(&cache, identifier) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                let uid = std::fs::metadata(home)?.uid();
+                let uid = rustix::process::geteuid().as_raw();
                 endpoint_at(short_base.join(format!("{DIR_NAME}-{uid}")), identifier)
             }
             result => result,
@@ -473,26 +499,42 @@ mod platform {
         Ok(())
     }
 
-    /// The lock file was just opened by this process, so its owner is the
-    /// current user (when it already existed, only that user could have
-    /// written into a 0700 directory). The directory must have the same owner,
-    /// or someone else controls where this launch's argv would go.
+    /// Both the directory and the lock file must belong to this process's
+    /// effective user. Checking against the process itself, not the lock
+    /// file's owner, matters: an attacker who pre-creates the directory can
+    /// also supply a lock file, and ACLs can let this user open it.
     pub(super) fn verify_lock_file(lock_path: &Path, lock: &File) -> io::Result<()> {
         let dir = lock_path
             .parent()
             .ok_or_else(|| untrusted(lock_path, "has no parent directory"))?;
         verify_dir(dir)?;
-        let dir_uid = std::fs::symlink_metadata(dir)?.uid();
-        verify_owner(dir, dir_uid, lock.metadata()?.uid())
+        let euid = rustix::process::geteuid().as_raw();
+        verify_owner(dir, std::fs::symlink_metadata(dir)?.uid(), euid)?;
+        verify_owner(lock_path, lock.metadata()?.uid(), euid)
     }
 
-    pub(super) fn verify_owner(dir: &Path, dir_uid: u32, current_uid: u32) -> io::Result<()> {
-        if dir_uid != current_uid {
+    pub(super) fn verify_owner(path: &Path, owner_uid: u32, current_uid: u32) -> io::Result<()> {
+        if owner_uid != current_uid {
             return Err(untrusted(
-                dir,
-                &format!("is owned by uid {dir_uid}, not the current user ({current_uid})"),
+                path,
+                &format!("is owned by uid {owner_uid}, not the current user ({current_uid})"),
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn bind_name(socket: &SocketAddr) -> io::Result<BindName> {
+        match socket {
+            SocketAddr::Path(path) => Ok(BindName::Path(path.clone())),
+            SocketAddr::PipeFile(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "named pipes are Windows-only",
+            )),
+        }
+    }
+
+    /// A Unix socket's path is fixed; there is nothing to publish.
+    pub(super) fn publish(_socket: &SocketAddr, _bind: &BindName) -> io::Result<()> {
         Ok(())
     }
 
@@ -526,32 +568,84 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{stable_hash, Endpoint, SocketAddr};
-    use std::{fs::File, io, path::Path, path::PathBuf};
+    use super::{BindName, Endpoint, SocketAddr};
+    use std::{
+        collections::hash_map::RandomState,
+        fs::File,
+        hash::BuildHasher,
+        io,
+        path::{Path, PathBuf},
+        time::Instant,
+    };
 
-    /// `%LOCALAPPDATA%` is per-user by ACL, so the lock lives there. The pipe
-    /// name is keyed on that directory rather than `USERNAME`, because a local
-    /// and a domain account can share a short name but never a profile.
+    /// `%LOCALAPPDATA%` is per-user by ACL, so the lock and the published
+    /// pipe name live there. The pipe namespace itself is shared by every
+    /// account, which is why the name is random per run and only readable
+    /// from this directory.
     pub(super) fn endpoint(identifier: &str) -> io::Result<Endpoint> {
         let local = std::env::var_os("LOCALAPPDATA")
             .filter(|dir| !dir.is_empty())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "%LOCALAPPDATA% is not set"))?;
-        let account = stable_hash(local.as_encoded_bytes());
         let dir = PathBuf::from(local).join(identifier);
         std::fs::create_dir_all(&dir)?;
-        Ok(Endpoint {
+        Ok(endpoint_in_dir(&dir))
+    }
+
+    pub(super) fn endpoint_in_dir(dir: &Path) -> Endpoint {
+        Endpoint {
             lock_path: dir.join("single-instance.lock"),
-            socket: SocketAddr::Pipe(format!("{identifier}-{account:016x}-si")),
-        })
+            socket: SocketAddr::PipeFile(dir.join("single-instance.pipe")),
+        }
     }
 
     pub(super) fn verify_lock_file(_lock_path: &Path, _lock: &File) -> io::Result<()> {
         Ok(())
     }
 
-    /// Named pipes vanish with their last handle; nothing is left behind.
-    pub(super) fn remove_stale_socket(_socket: &SocketAddr) -> io::Result<()> {
-        Ok(())
+    /// `RandomState` keys come from the OS random source, so the name can't
+    /// be guessed ahead of time by another account.
+    pub(super) fn bind_name(socket: &SocketAddr) -> io::Result<BindName> {
+        let SocketAddr::PipeFile(file) = socket else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix sockets are not used on Windows",
+            ));
+        };
+        let high = RandomState::new().hash_one(std::process::id());
+        let low = RandomState::new().hash_one(Instant::now());
+        let stem = file
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ide".to_string());
+        Ok(BindName::Pipe(format!("{stem}-{high:016x}{low:016x}-si")))
+    }
+
+    /// Written only after the pipe exists, and through a rename so a reader
+    /// never sees a half-written name.
+    pub(super) fn publish(socket: &SocketAddr, bind: &BindName) -> io::Result<()> {
+        let (SocketAddr::PipeFile(file), BindName::Pipe(name)) = (socket, bind) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pipe endpoint expected",
+            ));
+        };
+        let staging = file.with_extension("pipe.tmp");
+        std::fs::write(&staging, name)?;
+        std::fs::rename(&staging, file)
+    }
+
+    /// A crashed primary leaves its published name behind; the new lock
+    /// holder removes it before choosing a fresh one, so a secondary never
+    /// connects to a stale (and possibly squatted) name.
+    pub(super) fn remove_stale_socket(socket: &SocketAddr) -> io::Result<()> {
+        let SocketAddr::PipeFile(file) = socket else {
+            return Ok(());
+        };
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -575,23 +669,11 @@ mod tests {
 
     #[cfg(windows)]
     fn test_endpoint(dir: &Path, identifier: &str) -> Endpoint {
-        // Unique per test run so parallel tests and leftover pipes never meet.
-        let unique = format!(
-            "{identifier}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        )
-        .replace([' ', ':', '{', '}', ','], "_");
-        Endpoint {
-            lock_path: dir.join(format!("{identifier}.lock")),
-            socket: SocketAddr::Pipe(unique),
-        }
+        let dir = dir.join(identifier);
+        std::fs::create_dir_all(&dir).unwrap();
+        platform::endpoint_in_dir(&dir)
     }
 
-    /// Other tests in this binary spawn child processes, and a fork briefly
-    /// shares every open fd (the lock included) until the child execs. So a
-    /// lock that was just released can look held for a moment; retry the
-    /// claim until it wins.
     fn claim_primary_eventually(endpoint: &Endpoint) -> Primary {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -823,14 +905,6 @@ mod tests {
         claim_primary_eventually(&endpoint);
     }
 
-    #[test]
-    fn stable_hash_does_not_change_between_builds() {
-        // FNV-1a reference values; a change here would split launches across
-        // app versions onto different pipe names.
-        assert_eq!(stable_hash(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(stable_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
-    }
-
     #[cfg(unix)]
     mod unix {
         use super::*;
@@ -867,7 +941,7 @@ mod tests {
             let SocketAddr::Path(socket) = &endpoint.socket else {
                 panic!("expected a socket path");
             };
-            let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&home).unwrap());
+            let uid = rustix::process::geteuid().as_raw();
             assert!(socket.starts_with(short.path().join(format!("ide-si-{uid}"))));
             // Nothing was left half-created under the long home.
             assert!(!home.join(".cache/ide-si").exists());
@@ -932,8 +1006,8 @@ mod tests {
                 panic!("expected a socket path");
             };
             std::fs::write(socket, b"not a socket").unwrap();
-            let held = primary(claim(&endpoint, &message("/", &[])).unwrap());
-            assert!(held.listen(|_| {}).is_err());
+            let error = claim(&endpoint, &message("/", &[])).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             assert!(socket.is_file());
         }
 

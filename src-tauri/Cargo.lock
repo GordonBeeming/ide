@@ -2555,6 +2555,7 @@ dependencies = [
  "interprocess",
  "jiff 0.2.24",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tauri",
