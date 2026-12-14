@@ -3148,10 +3148,18 @@ fn claim_single_instance(identifier: &str) -> SingleInstance {
         }
     };
     let Some(args) = utf8_args(std::env::args_os()) else {
-        // The handoff protocol carries text. Rather than alter a path, let
-        // this launch start on its own and resolve its arguments natively.
-        eprintln!("single-instance: an argument isn't valid UTF-8; starting without handoff");
-        return SingleInstance::Primary(None);
+        // The handoff protocol carries text, so these arguments can't be
+        // forwarded without altering a path. This launch still owns the
+        // listener when it's first; otherwise it starts on its own and
+        // resolves its arguments natively.
+        eprintln!("single-instance: an argument isn't valid UTF-8; not forwarding this launch");
+        return match single_instance::claim_ownership(&endpoint) {
+            Ok(primary) => SingleInstance::Primary(primary),
+            Err(error) => {
+                eprintln!("single-instance: starting without handoff: {error}");
+                SingleInstance::Primary(None)
+            }
+        };
     };
     let launch = single_instance::Forwarded { cwd, args };
     match single_instance::claim(&endpoint, &launch) {
@@ -3182,8 +3190,12 @@ fn listen_for_later_launches(app: &tauri::AppHandle, primary: single_instance::P
         let dispatched = listener_app.run_on_main_thread(move || {
             handle_second_instance(&main_thread_app, &forwarded.args);
         });
-        if let Err(error) = dispatched {
-            let _ = listener_app.emit("app://error", error.to_string());
+        match dispatched {
+            Ok(()) => true,
+            Err(error) => {
+                let _ = listener_app.emit("app://error", error.to_string());
+                false
+            }
         }
     });
     match listening {

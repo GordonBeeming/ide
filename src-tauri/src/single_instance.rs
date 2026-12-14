@@ -19,7 +19,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use interprocess::{
@@ -51,6 +51,14 @@ const MAX_READERS: usize = 8;
 
 /// How often the accept loop checks for new launches and for shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
+/// A request expires this long before the secondary stops waiting, leaving
+/// room for the ack to travel back. Past its expiry the primary drops it, so
+/// a launch that gave up and started on its own never also opens here.
+const ACK_MARGIN: Duration = Duration::from_millis(500);
+
+/// How long shutdown waits for in-flight readers to finish.
+const READER_DRAIN: Duration = Duration::from_secs(1);
 
 /// Sent back by the primary once it has the whole message. The secondary
 /// only exits after reading it, so a launch is never reported as handed over
@@ -106,6 +114,7 @@ pub struct Primary {
 pub struct Owner {
     endpoint: Endpoint,
     stop: Arc<AtomicBool>,
+    readers: Arc<AtomicUsize>,
     thread: Mutex<Option<JoinHandle<()>>>,
     // Declared last so it is released after the listener has stopped.
     _lock: File,
@@ -119,41 +128,72 @@ pub fn endpoint(identifier: &str) -> io::Result<Endpoint> {
 /// that is. An error means single-instance can't be used safely for this
 /// launch; the caller should start normally without it.
 pub fn claim(endpoint: &Endpoint, launch: &Forwarded) -> io::Result<Claim> {
-    // Checked before anything else so an oversized launch never exits
-    // believing it was handed over.
-    let payload = encode(launch)?;
+    let lock = open_lock(endpoint)?;
+    match lock.try_lock() {
+        Ok(()) => become_primary(endpoint, lock),
+        Err(TryLockError::WouldBlock) => {
+            // Encoded only when forwarding: a launch too large to hand over
+            // can still become the primary when nothing else is running.
+            let delivered = encode(launch).and_then(|payload| deliver(&endpoint.socket, payload));
+            match delivered {
+                Ok(()) => Ok(Claim::Forwarded),
+                // The primary may have exited mid-handoff; if the lock is free
+                // now, this launch takes over instead of running unowned.
+                Err(error) => match lock.try_lock() {
+                    Ok(()) => become_primary(endpoint, lock),
+                    Err(_) => Err(error),
+                },
+            }
+        }
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Takes ownership if nothing else holds it, without forwarding anything.
+/// For a launch whose arguments can't be handed over: it should still own
+/// the listener when it's first, and start on its own when it isn't.
+pub fn claim_ownership(endpoint: &Endpoint) -> io::Result<Option<Primary>> {
+    let lock = open_lock(endpoint)?;
+    match lock.try_lock() {
+        Ok(()) => match become_primary(endpoint, lock)? {
+            Claim::Primary(primary) => Ok(Some(primary)),
+            Claim::Forwarded => Ok(None),
+        },
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn open_lock(endpoint: &Endpoint) -> io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&endpoint.lock_path)?;
     platform::verify_lock_file(&endpoint.lock_path, &lock)?;
-    match lock.try_lock() {
-        Ok(()) => {
-            // Cleared as soon as ownership is won, not when listening starts
-            // later, so a secondary arriving in between never reads an
-            // address left by a crashed primary.
-            platform::remove_stale_socket(&endpoint.socket)?;
-            Ok(Claim::Primary(Primary {
-                _lock: lock,
-                endpoint: endpoint.clone(),
-            }))
-        }
-        Err(TryLockError::WouldBlock) => {
-            deliver(&endpoint.socket, payload)?;
-            Ok(Claim::Forwarded)
-        }
-        Err(TryLockError::Error(error)) => Err(error),
-    }
+    Ok(lock)
+}
+
+fn become_primary(endpoint: &Endpoint, lock: File) -> io::Result<Claim> {
+    // Cleared as soon as ownership is won, not when listening starts later,
+    // so a secondary arriving in between never reads an address left by a
+    // crashed primary.
+    platform::remove_stale_socket(&endpoint.socket)?;
+    Ok(Claim::Primary(Primary {
+        _lock: lock,
+        endpoint: endpoint.clone(),
+    }))
 }
 
 impl Primary {
     /// Starts accepting forwarded launches on a dedicated thread.
     /// `on_message` runs off the main thread; callers that touch windows
-    /// must hop to it themselves.
+    /// must hop to it themselves. It returns whether the app took the launch
+    /// (queued it, not necessarily opened it yet); only then is the sender
+    /// told it can exit.
     pub fn listen<F>(self, on_message: F) -> io::Result<Owner>
     where
-        F: Fn(Forwarded) + Send + Sync + 'static,
+        F: Fn(Forwarded) -> bool + Send + Sync + 'static,
     {
         platform::remove_stale_socket(&self.endpoint.socket)?;
         let bind = platform::bind_name(&self.endpoint.socket)?;
@@ -172,6 +212,7 @@ impl Primary {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let readers = Arc::new(AtomicUsize::new(0));
+        let thread_readers = Arc::clone(&readers);
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
@@ -191,28 +232,28 @@ impl Primary {
                     // Each launch is read on its own thread: named pipes have
                     // no read timeout, so a client that connects and stalls
                     // must not hold up the launches behind it.
-                    if readers.fetch_add(1, Ordering::SeqCst) >= MAX_READERS {
-                        readers.fetch_sub(1, Ordering::SeqCst);
+                    if thread_readers.fetch_add(1, Ordering::SeqCst) >= MAX_READERS {
+                        thread_readers.fetch_sub(1, Ordering::SeqCst);
                         eprintln!(
                             "single-instance: refused a launch, {MAX_READERS} are already being read"
                         );
                         continue;
                     }
                     let on_message = Arc::clone(&on_message);
-                    let reader_count = Arc::clone(&readers);
+                    let reader_count = Arc::clone(&thread_readers);
+                    let reader_stop = Arc::clone(&thread_stop);
                     let spawned = std::thread::Builder::new()
                         .name("single-instance-read".into())
                         .spawn(move || {
-                            match read_message(stream) {
-                                Ok(message) => on_message(message),
-                                Err(error) => {
-                                    eprintln!("single-instance: ignored a launch message: {error}")
-                                }
+                            if let Err(error) =
+                                handle_connection(stream, &reader_stop, on_message.as_ref())
+                            {
+                                eprintln!("single-instance: ignored a launch: {error}");
                             }
                             reader_count.fetch_sub(1, Ordering::SeqCst);
                         });
                     if let Err(error) = spawned {
-                        readers.fetch_sub(1, Ordering::SeqCst);
+                        thread_readers.fetch_sub(1, Ordering::SeqCst);
                         eprintln!("single-instance: could not read a launch: {error}");
                     }
                 }
@@ -220,6 +261,7 @@ impl Primary {
         Ok(Owner {
             endpoint: self.endpoint,
             stop,
+            readers,
             thread: Mutex::new(Some(thread)),
             _lock: self._lock,
         })
@@ -243,6 +285,13 @@ impl Owner {
             thread
                 .join()
                 .map_err(|_| io::Error::other("single-instance listener panicked"))?;
+        }
+        // Readers check the flag before dispatching, so none can hand a launch
+        // to this owner after it stops. Waiting for them is bounded: a
+        // stalled peer must not hold up exit.
+        let deadline = Instant::now() + READER_DRAIN;
+        while self.readers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         platform::remove_stale_socket(&self.endpoint.socket)
     }
@@ -333,6 +382,7 @@ fn decode(bytes: &[u8]) -> io::Result<Forwarded> {
 /// answers can't hang this launch: past [`DELIVERY_WAIT`] it gives up and the
 /// caller starts normally.
 fn deliver(socket: &SocketAddr, payload: Vec<u8>) -> io::Result<()> {
+    let expires = SystemTime::now() + DELIVERY_WAIT - ACK_MARGIN;
     let socket = socket.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
@@ -340,7 +390,7 @@ fn deliver(socket: &SocketAddr, payload: Vec<u8>) -> io::Result<()> {
         .spawn(move || {
             // The receiver is gone only when the wait below timed out, and
             // that error has already been returned to the caller.
-            let _ = tx.send(send_with_retry(&socket, &payload));
+            let _ = tx.send(send_with_retry(&socket, &payload, expires));
         })?;
     match rx.recv_timeout(DELIVERY_WAIT) {
         Ok(result) => result,
@@ -358,7 +408,7 @@ fn connect_bounded(socket: &SocketAddr, wait: Duration) -> io::Result<Stream> {
         .connect_sync()
 }
 
-fn send_with_retry(socket: &SocketAddr, payload: &[u8]) -> io::Result<()> {
+fn send_with_retry(socket: &SocketAddr, payload: &[u8], expires: SystemTime) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_WAIT;
     let mut stream = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -376,6 +426,7 @@ fn send_with_retry(socket: &SocketAddr, payload: &[u8]) -> io::Result<()> {
     let length = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "launch message is too large"))?;
     stream.write_all(&length.to_le_bytes())?;
+    stream.write_all(&unix_millis(expires)?.to_le_bytes())?;
     stream.write_all(payload)?;
     stream.flush()?;
     let mut ack = [0u8; 1];
@@ -402,7 +453,39 @@ fn is_retryable(error: &io::Error) -> bool {
     )
 }
 
-fn read_message(mut stream: Stream) -> io::Result<Forwarded> {
+fn unix_millis(time: SystemTime) -> io::Result<u64> {
+    let since = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    u64::try_from(since.as_millis())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+/// Reads one request and acks it only once it's current, the owner is still
+/// running, and the app took it. Anything else drops the connection without
+/// an ack, so the sender falls back to starting on its own.
+fn handle_connection<F>(mut stream: Stream, stop: &AtomicBool, on_message: &F) -> io::Result<()>
+where
+    F: Fn(Forwarded) -> bool,
+{
+    let (message, expires_ms) = read_request(&mut stream)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(io::Error::other("arrived while shutting down"));
+    }
+    if unix_millis(SystemTime::now())? >= expires_ms {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "arrived after the sender stopped waiting",
+        ));
+    }
+    if !on_message(message) {
+        return Err(io::Error::other("the app did not take the launch"));
+    }
+    stream.write_all(&[ACK])?;
+    stream.flush()
+}
+
+fn read_request(stream: &mut Stream) -> io::Result<(Forwarded, u64)> {
     match stream.set_recv_timeout(Some(READ_TIMEOUT)) {
         Ok(()) => {}
         // macOS answers EINVAL when the peer has already closed its end.
@@ -421,12 +504,11 @@ fn read_message(mut stream: Stream) -> io::Result<Forwarded> {
             "single-instance message is too large",
         ));
     }
+    let mut expires = [0u8; 8];
+    stream.read_exact(&mut expires)?;
     let mut bytes = vec![0u8; length];
     stream.read_exact(&mut bytes)?;
-    let message = decode(&bytes)?;
-    stream.write_all(&[ACK])?;
-    stream.flush()?;
-    Ok(message)
+    Ok((decode(&bytes)?, u64::from_le_bytes(expires)))
 }
 
 #[cfg(unix)]
@@ -746,9 +828,7 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.forward");
         let (tx, rx) = mpsc::channel();
         let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(move |forwarded| {
-                let _ = tx.send(forwarded);
-            })
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
             .unwrap();
 
         let sent = message("/work", &["ide", "/work/readme.md"]);
@@ -798,9 +878,7 @@ mod tests {
         let starter = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             starting
-                .listen(move |forwarded| {
-                    let _ = tx.send(forwarded);
-                })
+                .listen(move |forwarded| tx.send(forwarded).is_ok())
                 .unwrap()
         });
 
@@ -834,9 +912,7 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.big");
         let (tx, rx) = mpsc::channel();
         let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(move |forwarded| {
-                let _ = tx.send(forwarded);
-            })
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
             .unwrap();
 
         let huge = "x".repeat(MAX_MESSAGE_BYTES + 10);
@@ -851,9 +927,7 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.raw");
         let (tx, rx) = mpsc::channel();
         let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(move |forwarded| {
-                let _ = tx.send(forwarded);
-            })
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
             .unwrap();
 
         let mut raw = connect_bounded(&endpoint.socket, Duration::from_secs(2)).unwrap();
@@ -875,9 +949,7 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.stall");
         let (tx, rx) = mpsc::channel();
         let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(move |forwarded| {
-                let _ = tx.send(forwarded);
-            })
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
             .unwrap();
 
         // Connected, never writes, never closes for the rest of the test.
@@ -894,10 +966,12 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.noack");
         let _holder = primary(claim(&endpoint, &message("/", &[])).unwrap());
         // Something listens at the address but never answers.
+        let bind = platform::bind_name(&endpoint.socket).unwrap();
         let listener = ListenerOptions::new()
-            .name(endpoint.socket.name().unwrap())
+            .name(bind.name().unwrap())
             .create_sync()
             .unwrap();
+        platform::publish(&endpoint.socket, &bind).unwrap();
         let _silent = std::thread::spawn(move || {
             let held: Vec<_> = listener.incoming().take(1).collect();
             std::thread::sleep(DELIVERY_WAIT * 2);
@@ -915,7 +989,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = test_endpoint(dir.path(), "com.example.shutdown");
         let owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(|_| {})
+            .listen(|_| true)
             .unwrap();
         drop(owner);
 
@@ -929,9 +1003,7 @@ mod tests {
         let endpoint = test_endpoint(dir.path(), "com.example.flood");
         let (tx, rx) = mpsc::channel();
         let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-            .listen(move |forwarded| {
-                let _ = tx.send(forwarded);
-            })
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
             .unwrap();
 
         // More stalled peers than readers; the extras are refused, not queued.
@@ -946,6 +1018,80 @@ mod tests {
         let sent = message("/", &["ide", "after-flood.md"]);
         assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), sent);
+    }
+
+    #[test]
+    fn oversized_first_launch_still_becomes_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.bigfirst");
+        let huge = "x".repeat(MAX_MESSAGE_BYTES + 10);
+        assert!(matches!(
+            claim(&endpoint, &message("/", &[&huge])).unwrap(),
+            Claim::Primary(_)
+        ));
+    }
+
+    #[test]
+    fn claim_ownership_takes_a_free_lock_and_never_forwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.ownership");
+        let first = claim_ownership(&endpoint).unwrap();
+        assert!(first.is_some());
+        assert!(claim_ownership(&endpoint).unwrap().is_none());
+    }
+
+    #[test]
+    fn takes_over_when_the_primary_exits_mid_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.exiting");
+        let holder = primary(claim(&endpoint, &message("/", &[])).unwrap());
+        // Holds the lock without ever listening, then exits.
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        let outcome = claim(&endpoint, &message("/", &["ide"]));
+        exiting.join().unwrap();
+        // A fork elsewhere in this test binary can briefly keep the lock
+        // looking held; then the launch falls back, which is also correct.
+        match outcome {
+            Ok(Claim::Primary(_)) => {}
+            Ok(Claim::Forwarded) => panic!("nothing was listening to forward to"),
+            Err(_) => {
+                claim_primary_eventually(&endpoint);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_requests_are_dropped_without_an_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.expired");
+        let (tx, rx) = mpsc::channel();
+        let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
+            .listen(move |forwarded| tx.send(forwarded).is_ok())
+            .unwrap();
+
+        let payload = encode(&message("/", &["ide", "late.md"])).unwrap();
+        let mut raw = connect_bounded(&endpoint.socket, Duration::from_secs(2)).unwrap();
+        raw.write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        let already_expired = unix_millis(SystemTime::now()).unwrap() - 1;
+        raw.write_all(&already_expired.to_le_bytes()).unwrap();
+        raw.write_all(&payload).unwrap();
+        let mut reply = [0u8; 1];
+        assert!(raw.read_exact(&mut reply).is_err());
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn no_ack_when_the_app_does_not_take_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = test_endpoint(dir.path(), "com.example.refused");
+        let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
+            .listen(|_| false)
+            .unwrap();
+        assert!(claim(&endpoint, &message("/", &["ide"])).is_err());
     }
 
     #[cfg(unix)]
@@ -1032,9 +1178,7 @@ mod tests {
 
             let (tx, rx) = mpsc::channel();
             let _owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-                .listen(move |forwarded| {
-                    let _ = tx.send(forwarded);
-                })
+                .listen(move |forwarded| tx.send(forwarded).is_ok())
                 .unwrap();
             let sent = message("/", &["ide"]);
             assert!(matches!(claim(&endpoint, &sent).unwrap(), Claim::Forwarded));
@@ -1062,7 +1206,7 @@ mod tests {
                 panic!("expected a socket path");
             };
             let owner = primary(claim(&endpoint, &message("/", &[])).unwrap())
-                .listen(|_| {})
+                .listen(|_| true)
                 .unwrap();
             assert!(socket.exists());
             owner.shutdown().unwrap();
