@@ -4,6 +4,7 @@ mod git_commit;
 mod git_sync;
 mod http_server;
 mod lsp;
+mod single_instance;
 mod workspace;
 mod workspace_index;
 
@@ -1627,6 +1628,13 @@ fn resolve_frontend_dist(resource_dir: Option<PathBuf>, manifest_dist: PathBuf) 
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // Runs before Tauri builds the config windows, so a launch that is handed to
+    // the running instance exits without flashing a window of its own.
+    let single_instance_primary = match claim_single_instance(&context.config().identifier) {
+        SingleInstance::Forwarded => std::process::exit(0),
+        SingleInstance::Primary(primary) => primary,
+    };
     let explicit_launch_target =
         resolve_explicit_launch_target().expect("failed to determine requested launch target");
     let browse_launch_requested = is_browse_launch();
@@ -1678,22 +1686,11 @@ pub fn run() {
     let http_state = app_state.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            match explicit_launch_target_from_args(&args) {
-                Ok(Some(target)) => {
-                    if let Err(error) = open_launch_target_window(app, target, true) {
-                        let _ = app.emit("app://error", error.to_string());
-                    }
-                }
-                Ok(None) => focus_first_window(app),
-                Err(error) => {
-                    let _ = app.emit("app://error", error.to_string());
-                    focus_first_window(app);
-                }
-            }
-        }))
         .manage(app_state)
         .setup(move |app| {
+            if let Some(primary) = single_instance_primary {
+                listen_for_later_launches(app.handle(), primary);
+            }
             let recent_store_path = app
                 .path()
                 .app_data_dir()
@@ -2149,9 +2146,13 @@ pub fn run() {
             start_lsp,
             send_lsp_message
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building application")
         .run(|app, event| {
+            if let tauri::RunEvent::Exit = &event {
+                release_single_instance();
+            }
+
             // A browse launch hides the `main` window and opens no visible window, so a
             // dock-icon click reactivates an app with nothing to focus. Re-show + focus
             // `main` (only hidden, never destroyed) so the dock icon can always summon it.
@@ -3120,6 +3121,118 @@ where
     }
 }
 
+enum SingleInstance {
+    /// This process is the running instance. `None` when single-instance
+    /// couldn't be used safely, in which case the app still starts, just
+    /// without forwarding.
+    Primary(Option<single_instance::Primary>),
+    /// The running instance took this launch's argv; this process should exit.
+    Forwarded,
+}
+
+// Keyed by bundle identifier, so the dev build (`com.gordonbeeming.ide.dev`)
+// and the installed app never forward launches into each other.
+fn claim_single_instance(identifier: &str) -> SingleInstance {
+    let endpoint = match single_instance::endpoint(identifier) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            eprintln!("single-instance: disabled for this launch: {error}");
+            return SingleInstance::Primary(None);
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd.to_string_lossy().into_owned(),
+        Err(error) => {
+            eprintln!("single-instance: could not read the working directory: {error}");
+            String::new()
+        }
+    };
+    let Some(args) = utf8_args(std::env::args_os()) else {
+        // The handoff protocol carries text, so these arguments can't be
+        // forwarded without altering a path. This launch still owns the
+        // listener when it's first; otherwise it starts on its own and
+        // resolves its arguments natively.
+        eprintln!("single-instance: an argument isn't valid UTF-8; not forwarding this launch");
+        return match single_instance::claim_ownership(&endpoint) {
+            Ok(primary) => SingleInstance::Primary(primary),
+            Err(error) => {
+                eprintln!("single-instance: starting without handoff: {error}");
+                SingleInstance::Primary(None)
+            }
+        };
+    };
+    let launch = single_instance::Forwarded { cwd, args };
+    match single_instance::claim(&endpoint, &launch) {
+        Ok(single_instance::Claim::Primary(primary)) => SingleInstance::Primary(Some(primary)),
+        Ok(single_instance::Claim::Forwarded) => SingleInstance::Forwarded,
+        // Starting a second copy beats exiting without opening what was asked.
+        Err(error) => {
+            eprintln!("single-instance: starting without handoff: {error}");
+            SingleInstance::Primary(None)
+        }
+    }
+}
+
+fn utf8_args(args: impl Iterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    args.map(|arg| arg.into_string().ok()).collect()
+}
+
+// Kept for the life of the process: it holds the ownership lock, and only the
+// owner removes the socket on exit.
+static SINGLE_INSTANCE_OWNER: std::sync::OnceLock<single_instance::Owner> =
+    std::sync::OnceLock::new();
+
+fn listen_for_later_launches(app: &tauri::AppHandle, primary: single_instance::Primary) {
+    let listener_app = app.clone();
+    let listening = primary.listen(move |forwarded| {
+        let main_thread_app = listener_app.clone();
+        // Opening a window needs the main thread; the listener runs on its own.
+        let dispatched = listener_app.run_on_main_thread(move || {
+            handle_second_instance(&main_thread_app, &forwarded.args);
+        });
+        match dispatched {
+            Ok(()) => true,
+            Err(error) => {
+                let _ = listener_app.emit("app://error", error.to_string());
+                false
+            }
+        }
+    });
+    match listening {
+        Ok(owner) => {
+            if SINGLE_INSTANCE_OWNER.set(owner).is_err() {
+                eprintln!("single-instance: listener was started twice");
+            }
+        }
+        Err(error) => {
+            eprintln!("single-instance: could not listen for later launches: {error}")
+        }
+    }
+}
+
+fn release_single_instance() {
+    if let Some(owner) = SINGLE_INSTANCE_OWNER.get() {
+        if let Err(error) = owner.shutdown() {
+            eprintln!("single-instance: could not shut down on exit: {error}");
+        }
+    }
+}
+
+fn handle_second_instance(app: &tauri::AppHandle, args: &[String]) {
+    match explicit_launch_target_from_args(args) {
+        Ok(Some(target)) => {
+            if let Err(error) = open_launch_target_window(app, target, true) {
+                let _ = app.emit("app://error", error.to_string());
+            }
+        }
+        Ok(None) => focus_first_window(app),
+        Err(error) => {
+            let _ = app.emit("app://error", error.to_string());
+            focus_first_window(app);
+        }
+    }
+}
+
 fn focus_first_window(app: &tauri::AppHandle) {
     if let Some(window) = active_window(app) {
         focus_window(&window);
@@ -3216,7 +3329,7 @@ fn open_launch_request_window(app: &tauri::AppHandle, request: OpenLaunchRequest
 fn explicit_launch_target_from_args(
     args: &[String],
 ) -> Result<Option<LaunchTarget>, std::io::Error> {
-    // The single-instance plugin forwards the *new* invocation's full argv, so
+    // A forwarded launch carries the *new* invocation's full argv, so
     // args[0] is the executable that received the request — which may be a
     // different build than this running instance (the installed binary
     // forwarding into a `tauri dev` process, or vice-versa). Drop it instead of
@@ -3262,6 +3375,20 @@ fn project_root_for_process_dir(process_dir: &std::path::Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn utf8_args_refuses_non_utf8_instead_of_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let good = vec![OsString::from("ide"), OsString::from("a b.md")];
+        assert_eq!(
+            super::utf8_args(good.into_iter()),
+            Some(vec!["ide".to_string(), "a b.md".to_string()])
+        );
+        let bad = vec![OsString::from("ide"), OsString::from_vec(vec![0xff, 0xfe])];
+        assert_eq!(super::utf8_args(bad.into_iter()), None);
+    }
+
     use super::*;
     use tempfile::tempdir;
 
